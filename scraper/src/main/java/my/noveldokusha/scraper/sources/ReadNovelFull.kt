@@ -34,6 +34,10 @@ class ReadNovelFull(
     override val catalogUrl = "https://readnovelfull.com/novel-list/most-popular-novel"
     override val language = LanguageCode.ENGLISH
 
+    override suspend fun getChapterTitle(doc: Document): String? = withContext(Dispatchers.Default) {
+        doc.selectFirst(".chr-title, .chapter-title")?.text()?.trim()
+    }
+
     override suspend fun getChapterText(doc: Document): String = withContext(Dispatchers.Default) {
         doc.selectFirst("#chapter-content, #chr-content, .chapter-c, .chr-c")?.let { TextExtractor.get(it) } ?: ""
     }
@@ -131,17 +135,21 @@ class ReadNovelFull(
             doc.select(".list-novel .row, .list-truyen .row")
                 .mapNotNull {
                     val link = it.selectFirst("h3.novel-title a, h3.truyen-title a, h3.title a") ?: return@mapNotNull null
+                    val img = it.selectFirst("img")
+                    val cover = img?.attr("abs:src")?.takeIf { s -> s.isNotBlank() }
+                        ?: img?.attr("abs:data-src")?.takeIf { s -> s.isNotBlank() }
+                        ?: ""
                     BookResult(
                         title = link.text(),
                         url = link.attr("abs:href"),
-                        coverImageUrl = it.selectFirst("img")?.attr("abs:src") ?: ""
+                        coverImageUrl = cover
                     )
                 }
                 .let {
                     PagedList(
                         list = it,
                         index = index,
-                        isLastPage = it.isEmpty() || doc.select("ul.pagination li.next.disabled").isNotEmpty()
+                        isLastPage = it.isEmpty() || doc.selectFirst("ul.pagination li.next:not(.disabled) a") == null
                     )
                 }
         }

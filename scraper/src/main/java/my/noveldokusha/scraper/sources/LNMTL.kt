@@ -1,5 +1,6 @@
 package my.noveldokusha.scraper.sources
 
+import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import my.noveldokusha.core.LanguageCode
@@ -7,18 +8,20 @@ import my.noveldokusha.core.PagedList
 import my.noveldokusha.core.Response
 import my.noveldokusha.network.NetworkClient
 import my.noveldokusha.network.toDocument
+import my.noveldokusha.network.toJson
 import my.noveldokusha.network.tryConnect
 import my.noveldokusha.scraper.R
 import my.noveldokusha.scraper.SourceInterface
+import my.noveldokusha.scraper.TextExtractor
 import my.noveldokusha.scraper.domain.BookResult
 import my.noveldokusha.scraper.domain.ChapterResult
 import org.jsoup.nodes.Document
 
 /**
  * Novel main page (chapter list) example:
- * https://lnmtl.com/novel/novel-name
+ * https://lnmtl.com/novel/against-the-gods
  * Chapter url example:
- * https://lnmtl.com/chapter/novel-name-chapter-1
+ * https://lnmtl.com/chapter/against-the-gods-book-21-chapter-2203
  */
 class LNMTL(
     private val networkClient: NetworkClient
@@ -30,12 +33,12 @@ class LNMTL(
     override val language = LanguageCode.ENGLISH
 
     override suspend fun getChapterTitle(doc: Document): String? =
-        doc.selectFirst(".chapter-title, h1")?.text()
+        (doc.selectFirst(".chapter-title") ?: doc.selectFirst("h1"))?.text()?.trim()
 
     override suspend fun getChapterText(doc: Document): String = withContext(Dispatchers.Default) {
         doc.selectFirst(".chapter-body, .reading-content")?.let { element ->
-            element.select("script, .ads, .ad").remove()
-            element.html()
+            element.select("script, .ads, .ad, .original, sentence.original").remove()
+            TextExtractor.get(element)
         } ?: ""
     }
 
@@ -44,7 +47,8 @@ class LNMTL(
     ): Response<String?> = withContext(Dispatchers.Default) {
         tryConnect {
             val doc = networkClient.get(bookUrl).toDocument()
-            doc.selectFirst(".novel-cover img, .media-left img")?.attr("src")
+            doc.selectFirst(".novel-cover img, .media-left img[src^='http']")?.attr("abs:src")
+                ?: doc.selectFirst("meta[property=og:image]")?.attr("content")
         }
     }
 
@@ -53,7 +57,7 @@ class LNMTL(
     ): Response<String?> = withContext(Dispatchers.Default) {
         tryConnect {
             val doc = networkClient.get(bookUrl).toDocument()
-            doc.selectFirst(".description, .summary")?.text()
+            doc.selectFirst(".description, .summary")?.let { TextExtractor.get(it) }
         }
     }
 
@@ -62,18 +66,51 @@ class LNMTL(
     ): Response<List<ChapterResult>> = withContext(Dispatchers.Default) {
         tryConnect {
             val doc = networkClient.get(bookUrl).toDocument()
-            
-            // LNMTL often uses JavaScript to load chapters, but some are in the HTML
-            val chapters = doc.select(".chapter-list a, .chapters a").map {
+            val html = doc.html()
+            val chapters = mutableListOf<ChapterResult>()
+
+            val volumesMatch = Regex("""lnmtl\.volumes\s*=\s*(\[.*?]);""").find(html)
+            if (volumesMatch != null) {
+                val volumes = JsonParser.parseString(volumesMatch.groupValues[1]).asJsonArray
+                for (volEl in volumes) {
+                    val volObj = volEl.asJsonObject
+                    val volId = volObj.get("id")?.asInt ?: continue
+                    var page = 1
+                    while (true) {
+                        val apiUrl = "${baseUrl}chapter?page=$page&volumeId=$volId"
+                        val respJson = networkClient.get(apiUrl).toJson().asJsonObject
+                        val data = respJson.getAsJsonArray("data") ?: break
+                        for (chEl in data) {
+                            val ch = chEl.asJsonObject
+                            val slug = ch.get("slug")?.takeIf { !it.isJsonNull }?.asString ?: continue
+                            val num = ch.get("number")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                            val title = ch.get("title")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                            val fullTitle = if (num.isNotBlank() && title.isNotBlank()) "Ch. $num: $title"
+                            else if (num.isNotBlank()) "Ch. $num"
+                            else title
+                            chapters.add(
+                                ChapterResult(
+                                    title = fullTitle.trim(),
+                                    url = "${baseUrl}chapter/$slug"
+                                )
+                            )
+                        }
+                        val currentPage = respJson.get("current_page")?.asInt ?: page
+                        val lastPage = respJson.get("last_page")?.asInt ?: currentPage
+                        if (currentPage >= lastPage || data.size() == 0) break
+                        page++
+                    }
+                }
+            }
+
+            if (chapters.isNotEmpty()) return@tryConnect chapters.distinctBy { it.url }
+
+            doc.select(".chapter-list a, .chapters a, a[href*='/chapter/']").map {
                 ChapterResult(
                     title = it.text(),
                     url = it.attr("abs:href")
                 )
-            }
-            
-            if (chapters.isNotEmpty()) return@tryConnect chapters
-            
-            emptyList<ChapterResult>()
+            }.distinctBy { it.url }
         }
     }
 
@@ -82,14 +119,18 @@ class LNMTL(
     ): Response<PagedList<BookResult>> = withContext(Dispatchers.Default) {
         tryConnect {
             val page = index + 1
-            val url = "https://lnmtl.com/novel?page=$page"
+            val url = "${baseUrl}novel?page=$page"
 
             val doc = networkClient.get(url).toDocument()
             val books = doc.select(".novel-item, .media").mapNotNull {
-                val link = it.selectFirst("a") ?: return@mapNotNull null
-                val title = it.selectFirst(".novel-name, .media-heading")?.text() ?: link.text()
-                val bookCover = it.selectFirst("img")?.attr("src") ?: ""
-                
+                val link = it.selectFirst(".media-title a")
+                    ?: it.selectFirst(".novel-name a")
+                    ?: it.selectFirst("a[href*='/novel/']")
+                    ?: return@mapNotNull null
+                val title = link.text().trim()
+                if (title.isBlank()) return@mapNotNull null
+                val bookCover = it.selectFirst("img")?.attr("abs:src") ?: ""
+
                 BookResult(
                     title = title,
                     url = link.attr("abs:href"),
@@ -97,10 +138,11 @@ class LNMTL(
                 )
             }
 
+            val hasNext = doc.selectFirst(".pagination a[rel=next], .pagination li:not(.disabled) a[href*='page=${page + 1}']") != null
             PagedList(
                 list = books,
                 index = index,
-                isLastPage = books.isEmpty() || doc.selectFirst(".pagination .next") == null
+                isLastPage = books.isEmpty() || !hasNext
             )
         }
     }
@@ -113,18 +155,34 @@ class LNMTL(
             if (input.isBlank() || index > 0)
                 return@tryConnect PagedList.createEmpty(index = index)
 
-            val url = "https://lnmtl.com/novel?search=$input"
-            val doc = networkClient.get(url).toDocument()
-            
-            val books = doc.select(".novel-item, .media").mapNotNull {
-                val link = it.selectFirst("a") ?: return@mapNotNull null
-                val title = it.selectFirst(".novel-name, .media-heading")?.text() ?: link.text()
-                val bookCover = it.selectFirst("img")?.attr("src") ?: ""
-                
+            val catalogHtml = networkClient.get(catalogUrl).toDocument().html()
+            val prefetchPath = Regex("""prefetch:\s*['"]([^'"]*novels[^'"]*\.json)['"]""")
+                .find(catalogHtml)?.groupValues?.get(1)
+                ?: "/build/storage/novels-942e52eede.json"
+            val jsonUrl = if (prefetchPath.startsWith("http")) prefetchPath
+            else baseUrl.trimEnd('/') + (if (prefetchPath.startsWith("/")) "" else "/") + prefetchPath
+
+            val novelsArray = networkClient.get(jsonUrl).toJson().asJsonArray
+            val terms = input.trim().lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
+
+            val books = novelsArray.mapNotNull { el ->
+                val obj = el.asJsonObject
+                val name = obj.get("name")?.takeIf { !it.isJsonNull }?.asString ?: return@mapNotNull null
+                val alt = obj.get("name_alternative")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                val spelling = obj.get("name_spelling_clean")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                val acronym = obj.get("name_acronym")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                val haystack = "$name $alt $spelling $acronym".lowercase()
+
+                if (!terms.all { haystack.contains(it) }) return@mapNotNull null
+
+                val url = obj.get("url")?.takeIf { !it.isJsonNull }?.asString
+                    ?: "${baseUrl}novel/${obj.get("slug")?.asString ?: return@mapNotNull null}"
+                val image = obj.get("image")?.takeIf { !it.isJsonNull }?.asString ?: ""
+
                 BookResult(
-                    title = title,
-                    url = link.attr("abs:href"),
-                    coverImageUrl = bookCover
+                    title = name,
+                    url = url,
+                    coverImageUrl = image
                 )
             }
 

@@ -27,6 +27,10 @@ class NovelFull(
     override val catalogUrl = "https://novelfull.com/most-popular"
     override val language = LanguageCode.ENGLISH
 
+    override suspend fun getChapterTitle(doc: Document): String? = withContext(Dispatchers.Default) {
+        doc.selectFirst(".chapter-title, .chr-title")?.text()?.trim()
+    }
+
     override suspend fun getChapterText(doc: Document): String = withContext(Dispatchers.Default) {
         doc.selectFirst("#chapter-content, #chr-content, .chapter-c, .chr-c")?.let { TextExtractor.get(it) } ?: ""
     }
@@ -53,15 +57,19 @@ class NovelFull(
             
             if (novelId != null) {
                 try {
-                    val ajaxUrl = "https://novelfull.com/ajax/chapter-archive?novelId=$novelId"
+                    val ajaxUrl = "$baseUrl/ajax-chapter-option?novelId=$novelId"
                     networkClient.get(ajaxUrl).toDocument()
-                        .select("ul.list-chapter li a")
-                        .mapTo(chapters) {
+                        .select("option[value]")
+                        .mapNotNull { opt ->
+                            val rawUrl = opt.attr("value").trim()
+                            if (rawUrl.isBlank()) return@mapNotNull null
+                            val fullUrl = if (rawUrl.startsWith("http")) rawUrl else "$baseUrl/${rawUrl.removePrefix("/")}"
                             ChapterResult(
-                                title = it.text(),
-                                url = it.attr("abs:href")
+                                title = opt.text().trim(),
+                                url = fullUrl
                             )
                         }
+                        .let { chapters.addAll(it) }
                 } catch (e: Exception) {
                     // Fallback to direct parsing
                 }
@@ -88,17 +96,29 @@ class NovelFull(
             doc.select(".list-novel .row, .list-truyen .row")
                 .mapNotNull {
                     val link = it.selectFirst("h3.novel-title a, h3.truyen-title a") ?: return@mapNotNull null
+                    val img = it.selectFirst("img")
+                    val cover = img?.attr("abs:src")?.takeIf { s -> s.isNotBlank() }
+                        ?: img?.attr("abs:data-src")?.takeIf { s -> s.isNotBlank() }
+                        ?: ""
                     BookResult(
                         title = link.text(),
                         url = link.attr("abs:href"),
-                        coverImageUrl = it.selectFirst("img")?.attr("abs:src") ?: ""
+                        coverImageUrl = cover
                     )
                 }
-                .let { PagedList(it, index, it.isEmpty()) }
+                .let {
+                    PagedList(
+                        list = it,
+                        index = index,
+                        isLastPage = it.isEmpty() || doc.selectFirst("ul.pagination li.next:not(.disabled) a") == null
+                    )
+                }
         }
     }
 
     override suspend fun getCatalogSearch(index: Int, input: String): Response<PagedList<BookResult>> = withContext(Dispatchers.Default) {
+        if (input.isBlank())
+            return@withContext Response.Success(PagedList.createEmpty(index = index))
         tryConnect {
             val page = index + 1
             val url = baseUrl.toUrlBuilderSafe()
@@ -106,16 +126,27 @@ class NovelFull(
                 .add("keyword", input)
                 .add("page", page)
                 .toString()
-            networkClient.get(url).toDocument().select(".list-novel .row, .list-truyen .row")
+            val doc = networkClient.get(url).toDocument()
+            doc.select(".list-novel .row, .list-truyen .row")
                 .mapNotNull {
                     val link = it.selectFirst("h3.title a, h3.truyen-title a, h3.novel-title a") ?: return@mapNotNull null
+                    val img = it.selectFirst("img")
+                    val cover = img?.attr("abs:src")?.takeIf { s -> s.isNotBlank() }
+                        ?: img?.attr("abs:data-src")?.takeIf { s -> s.isNotBlank() }
+                        ?: ""
                     BookResult(
                         title = link.text(),
                         url = link.attr("abs:href"),
-                        coverImageUrl = it.selectFirst("img")?.attr("abs:src") ?: ""
+                        coverImageUrl = cover
                     )
                 }
-                .let { PagedList(it, index, it.isEmpty()) }
+                .let {
+                    PagedList(
+                        list = it,
+                        index = index,
+                        isLastPage = it.isEmpty() || doc.selectFirst("ul.pagination li.next:not(.disabled) a") == null
+                    )
+                }
         }
     }
 }

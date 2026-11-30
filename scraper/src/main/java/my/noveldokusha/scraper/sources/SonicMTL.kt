@@ -14,13 +14,21 @@ class SonicMTL(
 ) : BaseMadaraScraper(networkClient) {
     override val id = "sonicmtl"
     override val nameStrId = R.string.source_name_sonicmtl
-    override val baseUrl = "https://sonicmtl.com/"
-    override val catalogUrl = "https://sonicmtl.com/novel/?m_orderby=latest"
-    override val iconUrl = "https://sonicmtl.com/favicon.ico"
+    override val baseUrl = "https://www.sonicmtl.com/"
+    override val catalogUrl = "https://www.sonicmtl.com/novel/?m_orderby=latest"
+    override val iconUrl = "https://www.sonicmtl.com/favicon.ico"
     override val language = LanguageCode.ENGLISH
-    
+
     override val catalogOrderBy = "latest"
-    
+
+    override fun isLastPage(doc: Document): Boolean {
+        return doc.selectFirst("div.nav-previous.float-left, link[rel=next], .wp-pagenavi .nextpostslink, nav.navigation-ajax a.load-ajax") == null
+    }
+
+    override suspend fun getChapterTitle(doc: Document): String? = withContext(Dispatchers.Default) {
+        (doc.selectFirst("#chapter-heading") ?: doc.selectFirst("h1"))?.text()?.trim()
+    }
+
     override suspend fun getChapterText(doc: Document): String = withContext(Dispatchers.Default) {
         val container = doc.selectFirst(".reading-content .text-left")
             ?: doc.selectFirst(".reading-content")

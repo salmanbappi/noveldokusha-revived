@@ -68,17 +68,30 @@ class MeioNovel(
             doc.select(".list-novel .row, .listupd .bs")
                 .mapNotNull {
                     val link = it.selectFirst("a") ?: return@mapNotNull null
+                    val img = it.selectFirst("img")
+                    val cover = img?.attr("abs:data-src")?.takeIf { s -> s.isNotBlank() }
+                        ?: img?.attr("abs:lazy-src")?.takeIf { s -> s.isNotBlank() }
+                        ?: img?.attr("abs:src")?.takeIf { s -> s.isNotBlank() }
+                        ?: ""
+                    val title = it.selectFirst(".tt, h3, .title")?.text()?.takeIf { t -> t.isNotBlank() }
+                        ?: link.attr("title").takeIf { t -> t.isNotBlank() }
+                        ?: link.text()
                     BookResult(
-                        title = it.selectFirst(".tt, h3, .title")?.text() ?: "",
+                        title = title,
                         url = link.attr("abs:href"),
-                        coverImageUrl = it.selectFirst("img")?.attr("abs:src") ?: ""
+                        coverImageUrl = cover
                     )
                 }
-                .let { PagedList(it, index, it.isEmpty()) }
+                .let {
+                    val hasNext = doc.selectFirst(".bixbox .hpage .r, .bixbox .pagination .next, div.pagination .next, .next.page-numbers, a[rel=next], .nav-previous a, a.page-numbers[href*='/page/${page + 1}']") != null
+                    PagedList(it, index, it.isEmpty() || !hasNext)
+                }
         }
     }
 
     override suspend fun getCatalogSearch(index: Int, input: String): Response<PagedList<BookResult>> = withContext(Dispatchers.Default) {
+        if (input.isBlank())
+            return@withContext Response.Success(PagedList.createEmpty(index = index))
         tryConnect {
             val page = index + 1
             val url = baseUrl.toUrlBuilderSafe()
@@ -92,13 +105,21 @@ class MeioNovel(
                     val title = it.selectFirst(".tt, h3, .title, .post-title")?.text()?.takeIf { t -> t.isNotBlank() }
                         ?: link.attr("title").takeIf { t -> t.isNotBlank() }
                         ?: link.text()
+                    val img = it.selectFirst("img")
+                    val cover = img?.attr("abs:data-src")?.takeIf { s -> s.isNotBlank() }
+                        ?: img?.attr("abs:lazy-src")?.takeIf { s -> s.isNotBlank() }
+                        ?: img?.attr("abs:src")?.takeIf { s -> s.isNotBlank() }
+                        ?: ""
                     BookResult(
                         title = title,
                         url = link.attr("abs:href"),
-                        coverImageUrl = it.selectFirst("img")?.attr("abs:src") ?: ""
+                        coverImageUrl = cover
                     )
                 }
-                .let { PagedList(it, index, it.isEmpty()) }
+                .let {
+                    val hasNext = doc.selectFirst(".bixbox .hpage .r, .bixbox .pagination .next, div.pagination .next, .next.page-numbers, a[rel=next], .nav-previous a, a.page-numbers[href*='/page/${page + 1}']") != null
+                    PagedList(it, index, it.isEmpty() || !hasNext)
+                }
         }
     }
 }

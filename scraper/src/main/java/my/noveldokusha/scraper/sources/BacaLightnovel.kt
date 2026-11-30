@@ -44,17 +44,21 @@ class BacaLightnovel(
                             ?: it.selectFirst("img")?.attr("title")?.takeIf { t -> t.isNotBlank() }
                             ?: it.attr("title").takeIf { t -> t.isNotBlank() }
                             ?: it.text()
+                        val img = it.selectFirst("img")
+                        val cover = img?.attr("abs:data-src")?.takeIf { s -> s.isNotBlank() }
+                            ?: img?.attr("abs:src")?.takeIf { s -> s.isNotBlank() }
+                            ?: ""
                         BookResult(
                             title = title,
-                            url = it.attr("href") ?: "",
-                            coverImageUrl = it.selectFirst("img")?.attr("src") ?: "",
+                            url = it.attr("abs:href").ifBlank { it.attr("href") },
+                            coverImageUrl = cover,
                         )
                     }
                     .let {
                         PagedList(
                             list = it,
                             index = index,
-                            isLastPage = if (isSearch) doc.selectFirst(".bixbox .pagination .next") == null else doc.selectFirst(".bixbox .hpage .r") == null,
+                            isLastPage = it.isEmpty() || if (isSearch) doc.selectFirst(".bixbox .pagination .next, .pagination .next") == null else doc.selectFirst(".bixbox .hpage .r") == null,
                         )
                     }
             }
@@ -65,15 +69,16 @@ class BacaLightnovel(
 
     override suspend fun getChapterText(doc: Document): String =
         withContext(Dispatchers.Default) {
-            doc.selectFirst("div .epcontent[itemprop=text] .text-left")!!.let {
-                TextExtractor.get(it)
-            }
+            doc.selectFirst("div .epcontent[itemprop=text] .text-left, .epcontent, .entry-content")
+                ?.let { TextExtractor.get(it) } ?: ""
         }
 
     override suspend fun getBookCoverImageUrl(bookUrl: String): Response<String?> =
         withContext(Dispatchers.Default) {
             tryConnect {
-                networkClient.get(bookUrl).toDocument().selectFirst(".sertothumb img")?.attr("src")
+                val img = networkClient.get(bookUrl).toDocument().selectFirst(".sertothumb img")
+                img?.attr("abs:data-src")?.takeIf { it.isNotBlank() }
+                    ?: img?.attr("abs:src")?.takeIf { it.isNotBlank() }
             }
         }
 
@@ -95,11 +100,13 @@ class BacaLightnovel(
                     .get(bookUrl)
                     .toDocument()
                     .select(".eplister li")
-                    .map {
-                        ChapterResult(
-                            it.selectFirst(".epl-title")?.text() ?: "",
-                            it.selectFirst("a")?.attr("href") ?: ""
-                        )
+                    .mapNotNull {
+                        val a = it.selectFirst("a") ?: return@mapNotNull null
+                        val url = a.attr("abs:href").ifBlank { a.attr("href") }
+                        if (url.isBlank()) return@mapNotNull null
+                        val title = it.selectFirst(".epl-title")?.text()?.takeIf { t -> t.isNotBlank() }
+                            ?: a.text()
+                        ChapterResult(title.trim(), url)
                     }
                     .reversed()
             }
@@ -122,6 +129,8 @@ class BacaLightnovel(
         input: String,
     ): Response<PagedList<BookResult>> =
         withContext(Dispatchers.Default) {
+            if (input.isBlank())
+                return@withContext Response.Success(PagedList.createEmpty(index = index))
             val page = index + 1
             val url =
                 baseUrl

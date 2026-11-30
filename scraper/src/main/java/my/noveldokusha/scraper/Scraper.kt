@@ -93,26 +93,28 @@ class Scraper @Inject constructor(
             .removeSuffix("/")
     }
 
+    private fun hostMatches(url: String, baseUrl: String): Boolean {
+        val urlHost = normalizeUrl(url).substringBefore("/").substringBefore("?")
+        val baseHost = normalizeUrl(baseUrl).substringBefore("/").substringBefore("?")
+        if (baseHost.isEmpty()) return false
+        return urlHost == baseHost || urlHost.endsWith(".$baseHost")
+    }
+
     fun getCompatibleSourceCatalog(url: String): SourceInterface.Catalog? {
-        val normalizedUrl = normalizeUrl(url)
-        return sourcesCatalogsList.firstOrNull { 
-            val normalizedBase = normalizeUrl(it.baseUrl)
-            normalizedUrl.contains(normalizedBase)
+        return sourcesCatalogsList.firstOrNull {
+            hostMatches(url, it.baseUrl)
         }
     }
 
     fun getCompatibleSource(url: String): SourceInterface? {
-        val normalizedUrl = normalizeUrl(url)
-        return sourcesCatalogsList.firstOrNull { 
-            val normalizedBase = normalizeUrl(it.baseUrl)
-            normalizedUrl.contains(normalizedBase)
+        return sourcesCatalogsList.firstOrNull {
+            hostMatches(url, it.baseUrl)
         }
     }
 
     fun getCompatibleDatabase(url: String): DatabaseInterface? {
-        val normalizedUrl = normalizeUrl(url)
-        return databasesList.firstOrNull { 
-            normalizedUrl.startsWith(normalizeUrl(it.baseUrl)) 
+        return databasesList.firstOrNull {
+            hostMatches(url, it.baseUrl)
         }
     }
 
@@ -170,7 +172,7 @@ class Scraper @Inject constructor(
             url.contains("wuxiaworld.com") -> mapOf(
                 "title" to "h1", "cover" to "img.novel-cover", "chapter_list" to ".chapter-item a", "content" to "#chapter-content"
             )
-            url.contains("novelbin.com") || url.contains("novelbin.me") -> mapOf(
+            url.contains("novelbin.com") || url.contains("novelbin.me") || url.contains("novelping.com") -> mapOf(
                 "title" to ".title", "cover" to ".book img", "chapter_list" to "li a", "content" to "#chr-content"
             )
             url.contains("novelfull.com") || url.contains("readnovelfull.com") -> mapOf(

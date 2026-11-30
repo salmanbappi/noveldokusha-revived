@@ -19,6 +19,7 @@ import my.noveldokusha.scraper.TextExtractor
 import my.noveldokusha.scraper.domain.BookResult
 import my.noveldokusha.scraper.domain.ChapterResult
 import okhttp3.Headers
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 
 class NovelBin(
@@ -26,21 +27,22 @@ class NovelBin(
 ) : SourceInterface.Catalog {
     override val id = "novelbin"
     override val nameStrId = R.string.source_name_novelbin
-    override val baseUrl = "https://novelarrow.com"
-    override val catalogUrl = "https://novelarrow.com/sort/popular"
+    override val baseUrl = "https://novelping.com"
+    override val catalogUrl = "https://novelping.com/sort/popular"
     override val language = LanguageCode.ENGLISH
 
     private suspend fun getPagesList(index: Int, url: String) =
         withContext(Dispatchers.Default) {
             tryConnect {
                 networkClient.get(url).toDocument().run {
-                    val isLastPage = select("ul.pagination li.next.disabled").isNotEmpty()
+                    val isLastPage = selectFirst("ul.pagination li.next:not(.disabled) a") == null
                     val bookResults =
                         select(".list-novel .row").mapNotNull {
                             val link = it.selectFirst("h3.novel-title a") ?: return@mapNotNull null
+                            val img = it.selectFirst("img")
                             val bookCover =
-                                it.selectFirst("img")?.attr("abs:src")?.takeIf { it.isNotBlank() }
-                                    ?: it.selectFirst("img")?.attr("abs:data-src") 
+                                img?.attr("abs:data-src")?.takeIf { s -> s.isNotBlank() }
+                                    ?: img?.attr("abs:src")?.takeIf { s -> s.isNotBlank() }
                                     ?: ""
                             BookResult(
                                 title = link.text(),
@@ -54,7 +56,7 @@ class NovelBin(
         }
 
     override suspend fun getChapterTitle(doc: Document): String =
-        doc.selectFirst("h2 > .title-chapter")?.text() ?: ""
+        doc.selectFirst(".chr-title, .chapter-title, h2 > .title-chapter")?.text()?.trim() ?: ""
 
     override suspend fun getChapterText(doc: Document): String =
         doc.selectFirst("#chr-content")?.let { TextExtractor.get(it) } ?: ""
@@ -80,16 +82,19 @@ class NovelBin(
     override suspend fun getChapterList(bookUrl: String) =
         withContext(Dispatchers.Default) {
             tryConnect {
-                val keyId = networkClient
-                    .get(bookUrl)
-                    .toDocument()
-                    .expectFirst("meta[property=og:url]")
-                    .attr("content")
-                    .toUrlBuilderSafe()
-                    .build()
-                    .lastPathSegment!!
+                val bookDoc = networkClient.get(bookUrl).toDocument()
+                val keyId = bookDoc.selectFirst("#rating[data-novel-id]")
+                    ?.attr("data-novel-id")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: bookDoc.selectFirst("meta[property=og:url]")
+                        ?.attr("content")
+                        ?.takeIf { it.isNotBlank() }
+                        ?.toUrlBuilderSafe()
+                        ?.build()
+                        ?.lastPathSegment
+                    ?: bookUrl.substringBefore("?").trimEnd('/').substringAfterLast('/')
 
-                getRequest(
+                val ajaxDoc = getRequest(
                     url =
                     baseUrl
                         .toUrlBuilderSafe()
@@ -109,8 +114,28 @@ class NovelBin(
                 )
                     .let { networkClient.call(it) }
                     .toDocument()
-                    .select("ul.list-chapter li a")
-                    .map { ChapterResult(it.attr("title") ?: "", it.attr("href") ?: "") }
+
+                val directLinks = ajaxDoc.select("ul.list-chapter li a, [data-chapter-item] a")
+                val links = if (directLinks.isNotEmpty()) {
+                    directLinks
+                } else {
+                    val templateHtml = ajaxDoc.selectFirst("template[data-chapter-item-template], template")?.html() ?: ""
+                    if (templateHtml.isNotBlank()) {
+                        Jsoup.parseBodyFragment(templateHtml, baseUrl).select("li a, a[href]")
+                    } else {
+                        bookDoc.select("ul.list-chapter li a, .list-chapter li a")
+                    }
+                }
+
+                links.mapNotNull {
+                    val href = it.attr("abs:href").ifBlank { it.attr("href") }
+                    if (href.isBlank()) return@mapNotNull null
+                    ChapterResult(
+                        title = it.selectFirst(".chapter-title")?.text()?.trim()?.ifBlank { null }
+                            ?: it.attr("title").ifBlank { it.text() }.trim(),
+                        url = href
+                    )
+                }.distinctBy { it.url }
             }
         }
 
@@ -130,6 +155,8 @@ class NovelBin(
         input: String,
     ): Response<PagedList<BookResult>> =
         withContext(Dispatchers.Default) {
+            if (input.isBlank())
+                return@withContext Response.Success(PagedList.createEmpty(index = index))
             val page = index + 1
             val url =
                 baseUrl

@@ -51,29 +51,34 @@ class IndoWebnovel(private val networkClient: NetworkClient) : SourceInterface.C
                         PagedList(
                             list = it,
                             index = index,
-                            isLastPage = doc.selectFirst("div.pagination .next, .next.page-numbers") == null,
+                            isLastPage = it.isEmpty() || doc.selectFirst("div.pagination .next, .next.page-numbers") == null,
                         )
                     }
             }
         }
 
     override suspend fun getChapterTitle(doc: Document): String =
-        withContext(Dispatchers.Default) { doc.selectFirst("h2 > .title-chapter")?.text() ?: "" }
+        withContext(Dispatchers.Default) {
+            (doc.selectFirst("h2.title-chapter")
+                ?: doc.selectFirst("h2 > .title-chapter")
+                ?: doc.selectFirst("h1.entry-title"))?.text()?.replace(Regex("\\s+"), " ")?.trim() ?: ""
+        }
 
     override suspend fun getChapterText(doc: Document): String =
         withContext(Dispatchers.Default) {
-            doc.selectFirst(".epcontent, .entry-content, #readerarea, .reading-content, .container .adsads")
+            doc.selectFirst("#content[itemprop=description], #content, .epcontent, .entry-content, #readerarea, .reading-content")
                 ?.let { TextExtractor.get(it).trim() } ?: ""
         }
 
     override suspend fun getBookCoverImageUrl(bookUrl: String): Response<String?> =
         withContext(Dispatchers.Default) {
             tryConnect {
-                networkClient
+                val img = networkClient
                     .get(bookUrl)
                     .toDocument()
                     .selectFirst(".series-thumb:has(img) img")
-                    ?.attr("src")
+                img?.attr("abs:data-src")?.takeIf { it.isNotBlank() }
+                    ?: img?.attr("abs:src")?.takeIf { it.isNotBlank() }
             }
         }
 
@@ -93,8 +98,15 @@ class IndoWebnovel(private val networkClient: NetworkClient) : SourceInterface.C
                 networkClient
                     .get(bookUrl)
                     .toDocument()
-                    .select(".series-chapterlist .flexch-infoz a")
-                    .map { ChapterResult(it.attr("title") ?: "", it.attr("href") ?: "") }
+                    .select(".series-chapterlists .flexch-infoz a, .series-chapterlist .flexch-infoz a")
+                    .map {
+                        val rawTitle = it.selectFirst(".flexch-title")?.text()?.takeIf { t -> t.isNotBlank() }
+                            ?: it.attr("title").ifBlank { it.text() }
+                        ChapterResult(
+                            title = rawTitle.replace(Regex("\\s+"), " ").trim(),
+                            url = it.attr("abs:href").ifBlank { it.attr("href") }
+                        )
+                    }
                     .reversed()
             }
         }
@@ -115,6 +127,8 @@ class IndoWebnovel(private val networkClient: NetworkClient) : SourceInterface.C
         input: String,
     ): Response<PagedList<BookResult>> =
         withContext(Dispatchers.Default) {
+            if (input.isBlank())
+                return@withContext Response.Success(PagedList.createEmpty(index = index))
             val page = index + 1
             val url =
                 baseUrl

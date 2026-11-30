@@ -43,14 +43,26 @@ abstract class BaseScraperTemplate(
     protected open val selectSearchItemCover: String? = null
 
     // Optional transformations
-    protected open fun transformBookUrl(url: String): String =
-        if (url.startsWith("http")) url else baseUrl + url.removePrefix("/")
+    protected open fun transformBookUrl(url: String): String = when {
+        url.isBlank() -> ""
+        url.startsWith("http") -> url
+        url.startsWith("//") -> "https:$url"
+        else -> baseUrl.trimEnd('/') + "/" + url.removePrefix("/")
+    }
 
-    protected open fun chapterUrlTransform(url: String): String =
-        if (url.startsWith("http")) url else baseUrl + url.removePrefix("/")
+    protected open fun chapterUrlTransform(url: String): String = when {
+        url.isBlank() -> ""
+        url.startsWith("http") -> url
+        url.startsWith("//") -> "https:$url"
+        else -> baseUrl.trimEnd('/') + "/" + url.removePrefix("/")
+    }
 
-    protected open fun transformCoverUrl(url: String): String =
-        if (url.startsWith("http")) url else baseUrl + url.removePrefix("/")
+    protected open fun transformCoverUrl(url: String): String = when {
+        url.isBlank() -> ""
+        url.startsWith("http") -> url
+        url.startsWith("//") -> "https:$url"
+        else -> baseUrl.trimEnd('/') + "/" + url.removePrefix("/")
+    }
 
     // Template methods with default implementations
     override suspend fun getChapterTitle(doc: Document): String? = null
@@ -136,7 +148,7 @@ abstract class BaseScraperTemplate(
                 PagedList(
                     list = books,
                     index = index,
-                    isLastPage = isLastPage(doc)
+                    isLastPage = books.isEmpty() || isLastPage(doc)
                 )
             }
         }
@@ -150,8 +162,14 @@ abstract class BaseScraperTemplate(
 
             tryConnect {
                 val books = doc.select(searchItems).mapNotNull { element ->
-                    val title = element.selectFirst(searchTitle)?.text() ?: return@mapNotNull null
-                    val url = element.selectFirst(searchUrl)?.attr("href") ?: return@mapNotNull null
+                    val titleEl = element.selectFirst(searchTitle)
+                    val urlEl = element.selectFirst(searchUrl)
+                    val title = titleEl?.text()?.trim()?.ifBlank {
+                        titleEl.attr("title").ifBlank { element.selectFirst("img")?.attr("alt") ?: "" }
+                    } ?: return@mapNotNull null
+                    if (title.isBlank()) return@mapNotNull null
+                    val url = urlEl?.attr("abs:href")?.ifBlank { urlEl.attr("href") } ?: return@mapNotNull null
+                    if (url.isBlank()) return@mapNotNull null
                     val cover = element.selectFirst(searchCover)?.let { extractImageUrl(it) } ?: ""
 
                     BookResult(
@@ -164,14 +182,20 @@ abstract class BaseScraperTemplate(
                 PagedList(
                     list = books,
                     index = index,
-                    isLastPage = isLastPage(doc)
+                    isLastPage = books.isEmpty() || isLastPage(doc)
                 )
             }
         }
 
     protected open fun parseCatalogItem(element: Element): BookResult? {
-        val title = element.selectFirst(selectCatalogItemTitle)?.text() ?: return null
-        val url = element.selectFirst(selectCatalogItemUrl)?.attr("href") ?: return null
+        val titleEl = element.selectFirst(selectCatalogItemTitle)
+        val urlEl = element.selectFirst(selectCatalogItemUrl) ?: return null
+        val title = titleEl?.text()?.trim()?.ifBlank {
+            urlEl.attr("title").ifBlank { element.selectFirst("img")?.attr("alt") ?: "" }
+        } ?: return null
+        if (title.isBlank()) return null
+        val url = urlEl.attr("abs:href").ifBlank { urlEl.attr("href") }
+        if (url.isBlank()) return null
         val cover = element.selectFirst(selectCatalogItemCover)?.let { extractImageUrl(it) } ?: ""
 
         return BookResult(
@@ -199,11 +223,12 @@ abstract class BaseScraperTemplate(
         }
     }
     protected fun extractImageUrl(element: Element): String {
-        return when {
-            element.hasAttr("data-src") -> element.attr("data-src")
-            element.hasAttr("src") -> element.attr("src")
-            element.hasAttr("data-lazy-src") -> element.attr("data-lazy-src")
-            else -> ""
-        }
+        val dataSrc = element.attr("abs:data-src").ifBlank { element.attr("data-src") }
+        if (dataSrc.isNotBlank() && !dataSrc.startsWith("data:image")) return dataSrc
+        val lazySrc = element.attr("abs:data-lazy-src").ifBlank { element.attr("data-lazy-src") }
+        if (lazySrc.isNotBlank() && !lazySrc.startsWith("data:image")) return lazySrc
+        val src = element.attr("abs:src").ifBlank { element.attr("src") }
+        if (src.isNotBlank() && !src.startsWith("data:image")) return src
+        return ""
     }
 }

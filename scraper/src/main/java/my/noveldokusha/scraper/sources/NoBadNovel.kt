@@ -39,7 +39,7 @@ class NoBadNovel(
         }
 
     override suspend fun getChapterText(doc: Document): String = withContext(Dispatchers.Default) {
-        doc.selectFirst("div.text-base.sm\\:text-lg, div[class*=text-base], .chapter-content, .reading-content")?.let {
+        doc.selectFirst("div.text-base, div[class*=text-base], .chapter-content, .reading-content")?.let {
             it.select("script, ins, a, .hidden, .ads").remove()
             TextExtractor.get(it)
         } ?: ""
@@ -75,9 +75,10 @@ class NoBadNovel(
                 .map {
                     ChapterResult(
                         title = it.text().trim(),
-                        url = it.attr("href")
+                        url = it.attr("abs:href").ifBlank { it.attr("href") }
                     )
                 }
+                .distinctBy { it.url }
         }
     }
 
@@ -96,19 +97,20 @@ class NoBadNovel(
             val books = doc.select(".grid > div").mapNotNull {
                 val link = it.selectFirst("a[href*=/series/]") ?: return@mapNotNull null
                 val title = it.selectFirst("h4 a")?.text() ?: link.attr("href").split("/").last()
-                val bookCover = it.selectFirst("img[src]")?.attr("src") ?: ""
+                val bookCover = it.selectFirst("img[src]")?.attr("abs:src") ?: ""
                 
                 BookResult(
                     title = title,
-                    url = link.attr("href"),
+                    url = link.attr("abs:href"),
                     coverImageUrl = bookCover
                 )
             }
 
+            val hasNext = doc.selectFirst("a[href*='/series/page/${page + 1}']") != null
             PagedList(
                 list = books,
                 index = index,
-                isLastPage = books.isEmpty() || doc.selectFirst(".pagination a[href*=page/${page + 1}]") == null
+                isLastPage = books.isEmpty() || !hasNext
             )
         }
     }
@@ -122,29 +124,30 @@ class NoBadNovel(
             val url = baseUrl.toUrlBuilderSafe()
                 .addPath("series")
                 .apply {
-                    add("keyword", input)
                     if (page > 1) {
                         addPath("page", page.toString())
                     }
+                    add("keyword", input)
                 }
 
             val doc = networkClient.get(url).toDocument()
             val books = doc.select(".grid > div").mapNotNull {
                 val link = it.selectFirst("a[href*=/series/]") ?: return@mapNotNull null
                 val title = it.selectFirst("h4 a")?.text() ?: link.attr("href").split("/").last()
-                val bookCover = it.selectFirst("img[src]")?.attr("src") ?: ""
+                val bookCover = it.selectFirst("img[src]")?.attr("abs:src") ?: ""
                 
                 BookResult(
                     title = title,
-                    url = link.attr("href"),
+                    url = link.attr("abs:href"),
                     coverImageUrl = bookCover
                 )
             }
 
+            val hasNext = doc.selectFirst("a[href*='/series/page/${page + 1}']") != null
             PagedList(
                 list = books,
                 index = index,
-                isLastPage = books.isEmpty() || doc.selectFirst(".pagination a[href*=page/${page + 1}]") == null
+                isLastPage = books.isEmpty() || !hasNext
             )
         }
     }

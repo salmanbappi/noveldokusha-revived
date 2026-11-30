@@ -33,21 +33,21 @@ abstract class BaseMadaraScraper(
 ) : BaseScraperTemplate(networkClient) {
 
     // Default selectors for Madara-style sites
-    override val selectBookCover: String = ".summary_image img[data-src]"
+    override val selectBookCover: String = ".summary_image img"
     override val selectBookDescription: String = ".summary__content.show-more"
     override val selectChapterList: String = ".wp-manga-chapter a[href]"
     override val selectChapterContent: String = ".reading-content"
     override val selectCatalogItems: String = ".page-item-detail"
-    override val selectCatalogItemTitle: String = "a[href]"
-    override val selectCatalogItemUrl: String = "a[href]"
-    override val selectCatalogItemCover: String = "img[data-src]"
+    override val selectCatalogItemTitle: String = ".post-title h3 a, .post-title h5 a, .post-title a, .item-summary a"
+    override val selectCatalogItemUrl: String = ".post-title h3 a, .post-title h5 a, .post-title a, .item-summary a"
+    override val selectCatalogItemCover: String = "img"
     override val selectPaginationLastPage: String = "div.nav-previous.float-left"
 
     // Search selectors (Madara uses different structure for search results)
     override val selectSearchItems: String = ".c-tabs-item__content"
     override val selectSearchItemTitle: String = ".post-title h3 a"
     override val selectSearchItemUrl: String = ".post-title h3 a"
-    override val selectSearchItemCover: String = "img[data-src]"
+    override val selectSearchItemCover: String = "img"
 
     // Madara-specific settings
     protected open val catalogPath: String = "novel"

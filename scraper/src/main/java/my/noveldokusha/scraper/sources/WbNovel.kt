@@ -24,7 +24,7 @@ class WbNovel(private val networkClient: NetworkClient) : SourceInterface.Catalo
     override val id = "wbnovel"
     override val nameStrId = R.string.source_name_wb_novel
     override val baseUrl = "https://wbnovel.com/"
-    override val catalogUrl = "https://wbnovel.com/all-novel/"
+    override val catalogUrl = "https://wbnovel.com/nv/"
     override val iconUrl =
         "https://wbnovel.com/wp-content/uploads/2019/01/cropped-w-32x32.png"
     override val language = LanguageCode.INDONESIAN
@@ -39,20 +39,26 @@ class WbNovel(private val networkClient: NetworkClient) : SourceInterface.Catalo
                 val doc = networkClient.get(url).toDocument()
                 doc.select(
                         if (isSearch) ".tab-content-wrap .c-tabs-item .tab-thumb a"
-                        else ".tab-content-wrap .c-tabs-item .item-thumb a"
+                        else ".page-item-detail .item-thumb a"
                     )
                     .mapNotNull {
+                        val href = it.attr("abs:href").ifBlank { it.attr("href") }
+                        if (href.isBlank()) return@mapNotNull null
+                        val img = it.selectFirst("img")
+                        val cover = img?.attr("abs:data-src")?.takeIf { s -> s.isNotBlank() }
+                            ?: img?.attr("abs:src")?.takeIf { s -> s.isNotBlank() }
+                            ?: ""
                         BookResult(
-                            title = it.attr("title"),
-                            url = it.attr("href"),
-                            coverImageUrl = it.selectFirst("img")?.attr("src") ?: "",
+                            title = it.attr("title").ifBlank { it.text() },
+                            url = href,
+                            coverImageUrl = cover,
                         )
                     }
                     .let {
                         PagedList(
                             list = it,
                             index = index,
-                            isLastPage = doc.selectFirst(".nextpostslink") == null,
+                            isLastPage = it.isEmpty() || doc.selectFirst(".nav-previous, .nextpostslink") == null,
                         )
                     }
             }
@@ -72,11 +78,12 @@ class WbNovel(private val networkClient: NetworkClient) : SourceInterface.Catalo
     override suspend fun getBookCoverImageUrl(bookUrl: String): Response<String?> =
         withContext(Dispatchers.Default) {
             tryConnect {
-                networkClient
+                val img = networkClient
                     .get(bookUrl)
                     .toDocument()
-                    .selectFirst(".profile-manga .summary_image > a img ")
-                    ?.attr("src") ?: ""
+                    .selectFirst(".profile-manga .summary_image img")
+                img?.attr("abs:data-src")?.takeIf { it.isNotBlank() }
+                    ?: img?.attr("abs:src")?.takeIf { it.isNotBlank() }
             }
         }
 
@@ -100,9 +107,13 @@ class WbNovel(private val networkClient: NetworkClient) : SourceInterface.Catalo
                     .call(postData)
                     .toDocument()
                     .select("li[class=wp-manga-chapter]")
-                    .map {
+                    .mapNotNull {
+                        val a = it.selectFirst("a") ?: return@mapNotNull null
+                        val href = a.attr("abs:href").ifBlank { a.attr("href") }
+                        if (href.isBlank()) return@mapNotNull null
                         it.selectFirst("span")?.remove()
-                        ChapterResult(it.text() ?: "", it.selectFirst("a")?.attr("href") ?: "")
+                        val title = a.text().trim().ifBlank { it.text().trim() }
+                        ChapterResult(title, href)
                     }
                     .reversed()
             }
@@ -124,6 +135,8 @@ class WbNovel(private val networkClient: NetworkClient) : SourceInterface.Catalo
         input: String,
     ): Response<PagedList<BookResult>> =
         withContext(Dispatchers.Default) {
+            if (input.isBlank())
+                return@withContext Response.Success(PagedList.createEmpty(index = index))
             val page = index + 1
             val url =
                 baseUrl

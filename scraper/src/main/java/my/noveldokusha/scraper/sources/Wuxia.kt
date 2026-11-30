@@ -1,6 +1,7 @@
 package my.noveldokusha.scraper.sources
 
 import com.google.gson.Gson
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -8,6 +9,8 @@ import my.noveldokusha.core.LanguageCode
 import my.noveldokusha.core.PagedList
 import my.noveldokusha.core.Response
 import my.noveldokusha.network.NetworkClient
+import my.noveldokusha.network.add
+import my.noveldokusha.network.addPath
 import my.noveldokusha.network.toDocument
 import my.noveldokusha.network.toUrlBuilderSafe
 import my.noveldokusha.network.tryConnect
@@ -16,6 +19,7 @@ import my.noveldokusha.scraper.SourceInterface
 import my.noveldokusha.scraper.TextExtractor
 import my.noveldokusha.scraper.domain.BookResult
 import my.noveldokusha.scraper.domain.ChapterResult
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 
 class Wuxia(
@@ -24,26 +28,84 @@ class Wuxia(
     override val id = "wuxia"
     override val nameStrId = R.string.source_name_wuxia
     override val baseUrl = "https://wuxia.click"
-    override val catalogUrl = "https://wuxia.click"
+    override val catalogUrl = "https://wuxia.click/browse"
     override val language = LanguageCode.ENGLISH
 
     private val gson = Gson()
+    private val cdnBase = "https://cdn.wuxiaworld.eu"
 
-    override suspend fun getChapterTitle(doc: Document): String? = null
+    private fun extractNextData(doc: Document): JsonObject? {
+        val scriptData = doc.selectFirst("#__NEXT_DATA__")?.html() ?: return null
+        return try {
+            gson.fromJson(scriptData, JsonObject::class.java)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildCoverUrl(obj: JsonObject, size: Int = 240): String {
+        val coverKey = obj.get("coverKey")?.takeIf { !it.isJsonNull }?.asString
+        if (!coverKey.isNullOrBlank()) return "$cdnBase/$coverKey-$size.webp"
+        val coverOriginal = obj.get("coverOriginal")?.takeIf { !it.isJsonNull }?.asString
+        if (!coverOriginal.isNullOrBlank()) {
+            return if (coverOriginal.startsWith("http")) coverOriginal else "$cdnBase/$coverOriginal"
+        }
+        val image = obj.get("image")?.takeIf { !it.isJsonNull }?.asString
+        if (!image.isNullOrBlank()) return image
+        return ""
+    }
+
+    private fun parseItemsArray(items: JsonArray?): List<BookResult> {
+        if (items == null) return emptyList()
+        val books = mutableListOf<BookResult>()
+        for (el in items) {
+            val n = el.asJsonObject
+            val slug = n.get("slug")?.takeIf { !it.isJsonNull }?.asString ?: continue
+            val title = (n.get("title") ?: n.get("name"))?.takeIf { !it.isJsonNull }?.asString ?: continue
+            books.add(
+                BookResult(
+                    title = title,
+                    url = "$baseUrl/novel/$slug",
+                    coverImageUrl = buildCoverUrl(n, 240)
+                )
+            )
+        }
+        return books
+    }
+
+    override suspend fun getChapterTitle(doc: Document): String? = withContext(Dispatchers.Default) {
+        val pageProps = extractNextData(doc)?.getAsJsonObject("props")?.getAsJsonObject("pageProps")
+        val chapterTitle = pageProps?.getAsJsonObject("data")
+            ?.getAsJsonObject("chapter")
+            ?.get("title")?.takeIf { !it.isJsonNull }?.asString
+        chapterTitle ?: doc.selectFirst("h1")?.text()
+    }
 
     override suspend fun getChapterText(
         doc: Document
     ): String = withContext(Dispatchers.Default) {
-        doc.selectFirst("div.panel-body.article")?.let { TextExtractor.get(it) } ?: ""
+        val pageProps = extractNextData(doc)?.getAsJsonObject("props")?.getAsJsonObject("pageProps")
+        val paragraphs = pageProps?.getAsJsonObject("data")
+            ?.getAsJsonObject("chapter")
+            ?.getAsJsonArray("paragraphs")
+        if (paragraphs != null && paragraphs.size() > 0) {
+            val html = paragraphs.joinToString("\n") { "<p>${it.asString}</p>" }
+            return@withContext TextExtractor.get(Jsoup.parseBodyFragment(html).body())
+        }
+        doc.selectFirst("div.panel-body.article, .prose, article")?.let { TextExtractor.get(it) } ?: ""
     }
 
     override suspend fun getBookCoverImageUrl(
         bookUrl: String
     ): Response<String?> = withContext(Dispatchers.Default) {
         tryConnect {
-            networkClient.get(bookUrl).toDocument()
-                .selectFirst(".imageCover")
-                ?.selectFirst("img[src]")
+            val doc = networkClient.get(bookUrl).toDocument()
+            val novel = extractNextData(doc)
+                ?.getAsJsonObject("props")
+                ?.getAsJsonObject("pageProps")
+                ?.getAsJsonObject("novel")
+            val fromJson = novel?.let { buildCoverUrl(it, 480) }?.takeIf { it.isNotBlank() }
+            fromJson ?: doc.selectFirst("img[src*='cdn.wuxiaworld.eu'], .imageCover img[src]")
                 ?.attr("abs:src")
         }
     }
@@ -52,9 +114,13 @@ class Wuxia(
         bookUrl: String
     ): Response<String?> = withContext(Dispatchers.Default) {
         tryConnect {
-            networkClient.get(bookUrl).toDocument()
-                .selectFirst("div[itemprop=description]")
-                ?.let { TextExtractor.get(it) }
+            val doc = networkClient.get(bookUrl).toDocument()
+            val desc = extractNextData(doc)
+                ?.getAsJsonObject("props")
+                ?.getAsJsonObject("pageProps")
+                ?.getAsJsonObject("novel")
+                ?.get("description")?.takeIf { !it.isJsonNull }?.asString
+            desc ?: doc.selectFirst("div[itemprop=description]")?.let { TextExtractor.get(it) }
         }
     }
 
@@ -62,153 +128,76 @@ class Wuxia(
         bookUrl: String
     ): Response<List<ChapterResult>> = withContext(Dispatchers.Default) {
         tryConnect {
-            val slug = bookUrl.substringAfterLast("/")
+            val cleanBookUrl = bookUrl.split("?")[0].trimEnd('/')
+            val slug = cleanBookUrl.substringAfterLast("/")
             val chapters = mutableListOf<ChapterResult>()
 
-            // Try to fetch novel detail from API first
-            try {
-                val detailUrl = "https://wuxia.click/api/novels/$slug/"
-                val detailResponse = networkClient.get(detailUrl)
-                val detailBody = detailResponse.body?.string()
-                if (detailBody != null) {
-                    val detailJson = gson.fromJson(detailBody, JsonObject::class.java)
-                    val chapterList = detailJson.getAsJsonArray("chapterList")
-                    if (chapterList != null) {
-                        for (chapter in chapterList) {
-                            val c = chapter.asJsonObject
-                            chapters.add(
-                                ChapterResult(
-                                    title = c.get("name").asString,
-                                    url = baseUrl + "/novel/" + slug + "/" + c.get("slug").asString
-                                )
-                            )
-                        }
-                    }
-                    if (chapters.isNotEmpty()) return@tryConnect chapters
-                }
-            } catch (e: Exception) {
-                // Ignore
-            }
+            val firstDoc = networkClient.get(cleanBookUrl).toDocument()
+            val pageProps = extractNextData(firstDoc)
+                ?.getAsJsonObject("props")
+                ?.getAsJsonObject("pageProps")
+            val toc = pageProps?.getAsJsonObject("toc")
+            val rangesCount = toc?.getAsJsonArray("ranges")?.size() ?: 1
 
-            // Fallback to Chapters API
-            try {
-                val apiUrl = "https://wuxia.click/api/novels/$slug/chapters?page=1"
-                val response = networkClient.get(apiUrl)
-                val responseBody = response.body?.string()
-                if (responseBody != null && responseBody.trim().startsWith("{")) {
-                    val apiJson = try { gson.fromJson(responseBody, JsonObject::class.java) } catch (e: Exception) { null }
-                    val items = apiJson?.getAsJsonArray("items")
-                    if (items != null) {
-                        for (chapter in items) {
-                            val c = chapter.asJsonObject
-                            chapters.add(
-                                ChapterResult(
-                                    title = c.get("name").asString,
-                                    url = baseUrl + "/novel/" + slug + "/" + c.get("slug").asString
-                                )
-                            )
-                        }
-                    }
-                    if (chapters.isNotEmpty()) return@tryConnect chapters
-                }
-            } catch (e: Exception) {
-                // Ignore
-            }
-
-            val doc = networkClient.get(bookUrl).toDocument()
-            val scriptData = doc.select("#__NEXT_DATA__").firstOrNull()?.html()
-            if (scriptData != null) {
-                val json = try { gson.fromJson(scriptData, JsonObject::class.java) } catch (e: Exception) { null }
-                val queries = json?.getAsJsonObject("props")
-                    ?.getAsJsonObject("pageProps")
-                    ?.getAsJsonObject("dehydratedState")
-                    ?.getAsJsonArray("queries")
-                
-                if (queries != null) {
-                    for (query in queries) {
-                        val state = query.asJsonObject.getAsJsonObject("state")
-                        val data = state?.getAsJsonObject("data")
-                        if (data != null) {
-                            val item = if (data.has("item")) data.getAsJsonObject("item") else data
-                            val chapterList = if (item.has("chapterList")) item.getAsJsonArray("chapterList") else null
-                            if (chapterList != null) {
-                                for (chapter in chapterList) {
-                                    val c = chapter.asJsonObject
-                                    chapters.add(
-                                        ChapterResult(
-                                            title = c.get("name").asString,
-                                            url = baseUrl + "/novel/" + slug + "/" + c.get("slug").asString
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                if (chapters.isNotEmpty()) return@tryConnect chapters.distinctBy { it.url }
-            }
-            
-            // HTML Fallback for chapters
-            val finalChapters = mutableListOf<ChapterResult>()
-            doc.select(".list-chapter a, #list-chapter a, #chapters a, #chapter-list a, .list-truyen a, #tab-chapters a").forEach {
-                finalChapters.add(
-                    ChapterResult(
-                        title = it.text(),
-                        url = it.attr("abs:href")
+            fun addTocItems(tocObj: JsonObject?) {
+                val items = tocObj?.getAsJsonArray("items") ?: return
+                for (item in items) {
+                    val c = item.asJsonObject
+                    val number = c.get("number")?.takeIf { !it.isJsonNull }?.asInt ?: continue
+                    val title = c.get("title")?.takeIf { !it.isJsonNull }?.asString ?: "Chapter $number"
+                    chapters.add(
+                        ChapterResult(
+                            title = title,
+                            url = "$baseUrl/chapter/$slug-$number"
+                        )
                     )
-                )
+                }
             }
-            
-            if (finalChapters.isNotEmpty()) finalChapters.distinctBy { it.url }
-            else emptyList()
+
+            addTocItems(toc)
+
+            for (page in 2..rangesCount) {
+                val pageDoc = networkClient.get("$cleanBookUrl?page=$page").toDocument()
+                val pageToc = extractNextData(pageDoc)
+                    ?.getAsJsonObject("props")
+                    ?.getAsJsonObject("pageProps")
+                    ?.getAsJsonObject("toc")
+                addTocItems(pageToc)
+            }
+
+            if (chapters.isNotEmpty()) {
+                return@tryConnect chapters.distinctBy { it.url }
+            }
+
+            // HTML fallback
+            firstDoc.select("a[href*='/chapter/']").map {
+                ChapterResult(
+                    title = it.text(),
+                    url = it.attr("abs:href")
+                )
+            }.distinctBy { it.url }
         }
     }
 
     override suspend fun getCatalogList(
         index: Int
     ): Response<PagedList<BookResult>> = withContext(Dispatchers.Default) {
-        if (index > 0)
-            return@withContext Response.Success(PagedList.createEmpty(index = index))
-
         tryConnect {
-            val doc = networkClient.get(catalogUrl).toDocument()
-            val scriptData = doc.select("#__NEXT_DATA__").firstOrNull()?.html()
-            if (scriptData != null) {
-                val json = try { gson.fromJson(scriptData, JsonObject::class.java) } catch (e: Exception) { null }
-                val queries = json?.getAsJsonObject("props")
-                    ?.getAsJsonObject("pageProps")
-                    ?.getAsJsonObject("dehydratedState")
-                    ?.getAsJsonArray("queries")
-                
-                if (queries != null) {
-                    for (query in queries) {
-                        val data = query.asJsonObject.getAsJsonObject("state")?.get("data")
-                        if (data != null && data.isJsonArray) {
-                            val books = mutableListOf<BookResult>()
-                            for (entry in data.asJsonArray) {
-                                val entryObj = entry.asJsonObject
-                                val novels = if (entryObj.has("novels")) entryObj.getAsJsonArray("novels") else entryObj.getAsJsonArray("items")
-                                if (novels != null) {
-                                    for (novel in novels) {
-                                        val n = novel.asJsonObject
-                                        books.add(
-                                            BookResult(
-                                                title = n.get("name").asString,
-                                                url = baseUrl + "/novel/" + n.get("slug").asString,
-                                                coverImageUrl = n.get("image")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                            if (books.isNotEmpty()) return@tryConnect PagedList(books.distinctBy { it.url }, index, true)
-                        }
-                    }
-                }
-            }
-            
-            // Fallback
-            PagedList.createEmpty(index)
+            val page = index + 1
+            val url = catalogUrl.toUrlBuilderSafe().add("page", page).toString()
+            val doc = networkClient.get(url).toDocument()
+            val listing = extractNextData(doc)
+                ?.getAsJsonObject("props")
+                ?.getAsJsonObject("pageProps")
+                ?.getAsJsonObject("listing")
+            val books = parseItemsArray(listing?.getAsJsonArray("items")).distinctBy { it.url }
+            val currentPage = listing?.get("page")?.takeIf { !it.isJsonNull }?.asInt ?: page
+            val totalPages = listing?.get("totalPages")?.takeIf { !it.isJsonNull }?.asInt ?: currentPage
+            PagedList(
+                list = books,
+                index = index,
+                isLastPage = books.isEmpty() || currentPage >= totalPages
+            )
         }
     }
 
@@ -216,78 +205,28 @@ class Wuxia(
         index: Int,
         input: String
     ): Response<PagedList<BookResult>> = withContext(Dispatchers.Default) {
-        if (input.isBlank() || index > 0)
+        if (input.isBlank())
             return@withContext Response.Success(PagedList.createEmpty(index = index))
 
         tryConnect {
-            val url = "$baseUrl/search?q=$input"
+            val page = index + 1
+            val url = baseUrl.toUrlBuilderSafe()
+                .addPath("search", input)
+                .add("page", page)
+                .toString()
             val doc = networkClient.get(url).toDocument()
-            val scriptData = doc.select("#__NEXT_DATA__").firstOrNull()?.html()
-            if (scriptData != null) {
-                val json = try { gson.fromJson(scriptData, JsonObject::class.java) } catch (e: Exception) { null }
-                val queries = json?.getAsJsonObject("props")
-                    ?.getAsJsonObject("pageProps")
-                    ?.getAsJsonObject("dehydratedState")
-                    ?.getAsJsonArray("queries")
-                
-                if (queries != null) {
-                    for (query in queries) {
-                        val data = query.asJsonObject.getAsJsonObject("state")?.get("data")
-                        if (data != null) {
-                            val books = mutableListOf<BookResult>()
-                            if (data.isJsonArray) {
-                                for (entry in data.asJsonArray) {
-                                    val entryObj = entry.asJsonObject
-                                    val novels = entryObj.getAsJsonArray("novels") ?: entryObj.getAsJsonArray("items") ?: entryObj.getAsJsonArray("results")
-                                    if (novels != null) {
-                                        for (novel in novels) {
-                                            val n = novel.asJsonObject
-                                            books.add(
-                                                BookResult(
-                                                    title = n.get("name").asString,
-                                                    url = baseUrl + "/novel/" + n.get("slug").asString,
-                                                    coverImageUrl = n.get("image")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
-                            } else if (data.isJsonObject) {
-                                val dataObj = data.asJsonObject
-                                val results = dataObj.getAsJsonArray("results") ?: dataObj.getAsJsonArray("items") ?: dataObj.getAsJsonObject("data")?.getAsJsonArray("results")
-                                if (results != null) {
-                                    for (novel in results) {
-                                        val n = novel.asJsonObject
-                                        books.add(
-                                            BookResult(
-                                                title = n.get("name").asString,
-                                                url = baseUrl + "/novel/" + n.get("slug").asString,
-                                                coverImageUrl = n.get("image")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                            if (books.isNotEmpty()) return@tryConnect PagedList(books.distinctBy { it.url }, index, true)
-                        }
-                    }
-                }
-            }
-            
-            // HTML Fallback
-            doc.select(".list-novel .row, .list-truyen .row, .item").mapNotNull {
-                val link = it.selectFirst("a[href*='/novel/']") ?: return@mapNotNull null
-                val title = it.selectFirst("h3, .title, .tit")?.text() ?: link.text()
-                val cover = it.selectFirst("img")?.attr("abs:src") ?: ""
-                BookResult(
-                    title = title,
-                    url = link.attr("abs:href"),
-                    coverImageUrl = cover
-                )
-            }.let {
-                if (it.isNotEmpty()) PagedList(it.distinctBy { b -> b.url }, index, true)
-                else PagedList.createEmpty(index)
-            }
+            val result = extractNextData(doc)
+                ?.getAsJsonObject("props")
+                ?.getAsJsonObject("pageProps")
+                ?.getAsJsonObject("result")
+            val books = parseItemsArray(result?.getAsJsonArray("items")).distinctBy { it.url }
+            val currentPage = result?.get("page")?.takeIf { !it.isJsonNull }?.asInt ?: page
+            val totalPages = result?.get("totalPages")?.takeIf { !it.isJsonNull }?.asInt ?: currentPage
+            PagedList(
+                list = books,
+                index = index,
+                isLastPage = books.isEmpty() || currentPage >= totalPages
+            )
         }
     }
 }

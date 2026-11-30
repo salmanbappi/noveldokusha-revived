@@ -38,13 +38,16 @@ class SakuraNovel(private val networkClient: NetworkClient) : SourceInterface.Ca
                 doc.select(".flexbox2-item > .flexbox2-content, .listupd .bs")
                     .mapNotNull {
                         val link = it.selectFirst("a") ?: return@mapNotNull null
-                        val bookCover = it.selectFirst(".flexbox2-thumb > img, .thumb img")?.attr("src") ?: ""
+                        val img = it.selectFirst(".flexbox2-thumb > img, .thumb img, img")
+                        val bookCover = img?.attr("abs:data-src")?.takeIf { s -> s.isNotBlank() }
+                            ?: img?.attr("abs:src")?.takeIf { s -> s.isNotBlank() }
+                            ?: ""
                         val title = link.attr("title").takeIf { t -> t.isNotBlank() }
                             ?: it.selectFirst(".tt")?.text()?.takeIf { t -> t.isNotBlank() }
                             ?: link.text()
                         BookResult(
                             title = title,
-                            url = link.attr("href"),
+                            url = link.attr("abs:href").ifBlank { link.attr("href") },
                             coverImageUrl = bookCover,
                         )
                     }
@@ -52,28 +55,32 @@ class SakuraNovel(private val networkClient: NetworkClient) : SourceInterface.Ca
                         PagedList(
                             list = it,
                             index = index,
-                            isLastPage = doc.selectFirst("div.pagination .next") == null,
+                            isLastPage = it.isEmpty() || doc.selectFirst("div.pagination .next, .next.page-numbers") == null,
                         )
                     }
             }
         }
 
     override suspend fun getChapterTitle(doc: Document): String =
-        withContext(Dispatchers.Default) { doc.selectFirst("h2 > .title-chapter")?.text() ?: "" }
+        withContext(Dispatchers.Default) {
+            (doc.selectFirst("h2 > .title-chapter") ?: doc.selectFirst("h1.entry-title"))?.text()?.trim() ?: ""
+        }
 
     override suspend fun getChapterText(doc: Document): String =
         withContext(Dispatchers.Default) {
-            doc.selectFirst(".container .asdasd")!!.let { TextExtractor.get(it) }
+            doc.selectFirst(".container .asdasd, .epcontent, .entry-content, #readerarea, .reading-content")
+                ?.let { TextExtractor.get(it) } ?: ""
         }
 
     override suspend fun getBookCoverImageUrl(bookUrl: String): Response<String?> =
         withContext(Dispatchers.Default) {
             tryConnect {
-                networkClient
+                val img = networkClient
                     .get(bookUrl)
                     .toDocument()
                     .selectFirst(".series-thumb:has(img) img")
-                    ?.attr("src")
+                img?.attr("abs:data-src")?.takeIf { it.isNotBlank() }
+                    ?: img?.attr("abs:src")?.takeIf { it.isNotBlank() }
             }
         }
 
@@ -93,7 +100,13 @@ class SakuraNovel(private val networkClient: NetworkClient) : SourceInterface.Ca
                     .get(bookUrl)
                     .toDocument()
                     .select(".series-chapterlists .flexch-infoz a")
-                    .map { ChapterResult(it.attr("title") ?: "", it.attr("href") ?: "") }
+                    .mapNotNull {
+                        val url = it.attr("abs:href").ifBlank { it.attr("href") }
+                        if (url.isBlank()) return@mapNotNull null
+                        val title = it.selectFirst(".flexch-title")?.text()?.takeIf { t -> t.isNotBlank() }
+                            ?: it.attr("title").ifBlank { it.text() }
+                        ChapterResult(title.trim(), url)
+                    }
                     .reversed()
             }
         }
@@ -114,6 +127,8 @@ class SakuraNovel(private val networkClient: NetworkClient) : SourceInterface.Ca
         input: String,
     ): Response<PagedList<BookResult>> =
         withContext(Dispatchers.Default) {
+            if (input.isBlank())
+                return@withContext Response.Success(PagedList.createEmpty(index = index))
             val page = index + 1
             val url =
                 baseUrl
